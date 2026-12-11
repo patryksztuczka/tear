@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { host, testInfo } from "../src/index.ts";
 import { declareExtraProcesses, extraProcesses } from "../src/processes.ts";
 import { mysqlServer } from "../src/db/mysql/host.ts";
+import { postgresServer } from "../src/db/postgres/host.ts";
 
 const counter = () => host({ open: () => ({ n: 0 }), act: () => null });
 
@@ -22,6 +23,14 @@ describe("declaring the processes a host process runs", () => {
     mysqlServer();
     expect(extraProcesses()).toBe(before + 1);
     const info = testInfo({ kind: "tear-test", id: "bank", hosts: { app: counter() }, choices: () => [] });
+    expect(info.processes).toBe(1 + before + 1);
+  });
+
+  test("postgresServer() declares its owned postgres at construction", () => {
+    const before = extraProcesses();
+    postgresServer();
+    expect(extraProcesses()).toBe(before + 1);
+    const info = testInfo({ kind: "tear-test", id: "pg-bank", hosts: { app: counter() }, choices: () => [] });
     expect(info.processes).toBe(1 + before + 1);
   });
 });

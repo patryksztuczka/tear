@@ -52,6 +52,13 @@ export interface DbGatesOptions extends StepSchedulerOptions {
   readonly weightSettleMs?: number;
   /** Real ms a wait-for cycle may persist (the server is breaking a deadlock) before it counts as stuck (default 250; MySQL breaks a cycle in under 5 ms, spike S6). */
   readonly deadlockGraceMs?: number;
+  /**
+   * Optional real-ms quiet window when parked statements exist (default 0). Over a loopback TCP
+   * wire proxy, a client that just received a reply may take a fraction of a millisecond to write
+   * its next statement back across the socket; `waitActivityOr(quietSettleMs)` wakes immediately
+   * when that statement arrives and only waits the full window when the connection is truly idle.
+   */
+  readonly quietSettleMs?: number;
 }
 
 /** One `takeEvents` entry: a statement or gate the gates released, saw waiting, or ended. */
@@ -137,6 +144,7 @@ export class DbGates implements HostScheduler {
   private readonly pollMs: number;
   private readonly weightSettleMs: number;
   private readonly deadlockGraceMs: number;
+  private readonly quietSettleMs: number;
   private readonly taskContext = new AsyncLocalStorage<string>();
   private readonly stallListeners = new Set<(outcome: SchedulerSettle | null) => void>();
   private readonly conns: ConnState[] = [];
@@ -179,6 +187,7 @@ export class DbGates implements HostScheduler {
     this.pollMs = opts.pollMs ?? 2;
     this.weightSettleMs = opts.weightSettleMs ?? 50;
     this.deadlockGraceMs = opts.deadlockGraceMs ?? 250;
+    this.quietSettleMs = opts.quietSettleMs ?? 0;
   }
 
   /** Registers a physical connection; names it `c1`, `c2`, … in registration order. */
@@ -762,7 +771,19 @@ export class DbGates implements HostScheduler {
         continue;
       }
       quiet++;
-      if (quiet >= (units.length > 0 ? ACTIVE_QUIET_TURNS : IDLE_QUIET_TURNS)) return { kind: "quiet" };
+      const threshold = units.length > 0 || this.parkedItems().length > 0 ? ACTIVE_QUIET_TURNS : IDLE_QUIET_TURNS;
+      if (quiet >= threshold) {
+        if (this.quietSettleMs > 0 && this.parkedItems().length > 0) {
+          await this.waitActivityOr(this.quietSettleMs);
+          if (this.generation !== gen) return { kind: "teardown" };
+          if (this.activity !== seen) {
+            seen = this.activity;
+            quiet = 0;
+            continue;
+          }
+        }
+        return { kind: "quiet" };
+      }
     }
   }
 
@@ -1000,12 +1021,20 @@ function canWaitOnLock(sql: string | undefined): boolean {
 
 const PLAIN_READ_VERBS = new Set(["SELECT", "SHOW", "DESCRIBE", "DESC", "EXPLAIN", "VALUES", "TABLE"]);
 
+const LOCKING_FUNCTIONS = new Set([
+  "GET_LOCK",
+  "PG_ADVISORY_LOCK",
+  "PG_ADVISORY_LOCK_SHARED",
+  "PG_ADVISORY_XACT_LOCK",
+  "PG_ADVISORY_XACT_LOCK_SHARED",
+]);
+
 /** Whether one top-level statement is certainly a plain read that can never take a row lock. */
 function isCertainlyPlainRead(input: readonly SqlToken[]): boolean {
   const tokens = stripOuterParens(input);
   if (tokens.length === 0) return false;
   if (hasLockingClause(tokens)) return false;
-  if (tokens.some((token) => token.kind === "word" && token.text.toUpperCase() === "GET_LOCK")) return false;
+  if (tokens.some((token) => token.kind === "word" && LOCKING_FUNCTIONS.has(token.text.toUpperCase()))) return false;
   const verb = mainVerbIndex(tokens);
   if (verb < 0) return false;
   const keyword = tokens[verb]!.text.toUpperCase();
@@ -1025,7 +1054,9 @@ function isCertainlyPlainRead(input: readonly SqlToken[]): boolean {
 function hasLockingClause(tokens: readonly SqlToken[]): boolean {
   return (
     hasWordsAtAnyDepth(tokens, ["FOR", "UPDATE"]) ||
+    hasWordsAtAnyDepth(tokens, ["FOR", "NO", "KEY", "UPDATE"]) ||
     hasWordsAtAnyDepth(tokens, ["FOR", "SHARE"]) ||
+    hasWordsAtAnyDepth(tokens, ["FOR", "KEY", "SHARE"]) ||
     hasWordsAtAnyDepth(tokens, ["LOCK", "IN", "SHARE", "MODE"])
   );
 }
@@ -1223,24 +1254,28 @@ export function summarizeSql(sql: string): string {
       const table = tableAfter(tokens, 0, ["FROM"]);
       let summary = table === null ? "SELECT" : `SELECT ${table}`;
       if (hasWords(tokens, ["FOR", "UPDATE"])) summary += " FOR UPDATE";
+      else if (hasWords(tokens, ["FOR", "NO", "KEY", "UPDATE"])) summary += " FOR NO KEY UPDATE";
       else if (hasWords(tokens, ["FOR", "SHARE"])) summary += " FOR SHARE";
+      else if (hasWords(tokens, ["FOR", "KEY", "SHARE"])) summary += " FOR KEY SHARE";
       else if (hasWords(tokens, ["LOCK", "IN", "SHARE", "MODE"])) summary += " LOCK IN SHARE MODE";
       return summary;
     }
     case "UPDATE":
-      return withTable("UPDATE", tokens, 1, ["LOW_PRIORITY", "IGNORE"], []);
+      return withTable("UPDATE", tokens, 1, ["LOW_PRIORITY", "IGNORE", "ONLY"], []);
     case "INSERT":
     case "REPLACE":
       return withTable(keyword, tokens, 1, ["LOW_PRIORITY", "DELAYED", "HIGH_PRIORITY", "IGNORE"], ["INTO"]);
     case "DELETE":
-      return withTable("DELETE", tokens, 1, ["LOW_PRIORITY", "QUICK", "IGNORE"], ["FROM"]);
+      return withTable("DELETE", tokens, 1, ["LOW_PRIORITY", "QUICK", "IGNORE", "ONLY"], ["FROM"]);
     case "BEGIN":
       return "BEGIN";
     case "START":
       return tokens[1]?.kind === "word" && tokens[1].text.toUpperCase() === "TRANSACTION" ? "BEGIN" : "START";
     case "COMMIT":
+    case "END":
       return "COMMIT";
     case "ROLLBACK":
+    case "ABORT":
       return "ROLLBACK";
     case "SAVEPOINT":
       return "SAVEPOINT";
@@ -1338,6 +1373,18 @@ export function tokenizeSql(sql: string): SqlToken[] {
       }
       tokens.push({ kind: "string", text: "" });
       continue;
+    }
+    if (char === "$") {
+      // PostgreSQL dollar-quoted string literal (`$$...$$` or `$tag$...$tag$`).
+      // A parameter placeholder like `$1` starts with a digit and is not a dollar quote.
+      const match = /^\$([A-Za-z_][A-Za-z0-9_]*)?\$/.exec(sql.slice(i));
+      if (match !== null) {
+        const tag = match[0];
+        const end = sql.indexOf(tag, i + tag.length);
+        i = end < 0 ? sql.length : end + tag.length;
+        tokens.push({ kind: "string", text: "" });
+        continue;
+      }
     }
     if (WORD_CHAR.test(char)) {
       let end = i;

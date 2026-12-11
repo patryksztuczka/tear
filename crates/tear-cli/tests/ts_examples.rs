@@ -546,6 +546,48 @@ fn mysql_host_ts_finds_the_double_spend_and_replays() {
     assert_eq!(fixed["passed"], 100, "{fixed}");
 }
 
+/// The bank through tear's PostgreSQL proxy needs either an owned postgres binary (TEAR_POSTGRES)
+/// or an existing PostgreSQL server (TEAR_POSTGRES_URL); without either the test says so and passes.
+#[test]
+fn postgres_host_ts_finds_the_double_spend_and_replays() {
+    let has_url = std::env::var("TEAR_POSTGRES_URL").is_ok_and(|u| !u.is_empty());
+    let has_bin = std::env::var("TEAR_POSTGRES").is_ok_and(|p| !p.is_empty());
+    if !has_url && !has_bin {
+        eprintln!(
+            "skipping postgres_host_ts_finds_the_double_spend_and_replays: neither TEAR_POSTGRES_URL nor TEAR_POSTGRES is set"
+        );
+        return;
+    }
+    let file = "examples/postgres-host-ts/bank.tear.ts";
+
+    let (code, rep) = tear_test(file, &["--plant-bug", "--runs", "30"]);
+    assert_eq!(code, 0, "the default statement order hides it: {rep}");
+    assert_eq!(rep["passed"], 30, "{rep}");
+
+    let (code, rep) = tear_test(
+        file,
+        &["--plant-bug", "--schedule", "random", "--runs", "100"],
+    );
+    assert_eq!(code, 1, "{rep}");
+    assert_eq!(operator(&rep), "assert:no-overdraft", "{rep}");
+    assert_eq!(rep["failure"]["kind"]["phase"], "check", "{rep}");
+    let steps = rep["failure"]["steps"].as_array().unwrap();
+    assert_eq!(steps.len(), 1, "shrunk to one concurrent step: {rep}");
+    let round = steps[0]["step"]["round"].as_array().unwrap();
+    assert_eq!(round.len(), 2, "{rep}");
+    assert!(
+        round
+            .iter()
+            .all(|action| action["bank"]["op"].as_str() == Some("withdraw")),
+        "{rep}"
+    );
+    assert_replays(file, &["--plant-bug"], &rep);
+
+    let (code, fixed) = tear_test(file, &["--fixed", "--schedule", "random", "--runs", "50"]);
+    assert_eq!(code, 0, "the fixed bank never overdraws: {fixed}");
+    assert_eq!(fixed["passed"], 50, "{fixed}");
+}
+
 #[test]
 fn the_ledger_in_typescript_finds_a_lost_update_in_a_round() {
     let file = "examples/ledger/hosts/typescript/ledger.tear.ts";
